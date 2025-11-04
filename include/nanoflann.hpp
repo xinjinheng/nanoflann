@@ -739,6 +739,192 @@ struct SO3_Adaptor
     }
 };
 
+/** Cosine distance functor
+ *  Corresponding distance traits: nanoflann::metric_Cosine
+ *
+ * \tparam T Type of the elements (e.g. double, float)
+ * \tparam DataSource Source of the data, i.e. where the vectors are stored
+ * \tparam _DistanceType Type of distance variables (must be signed) (e.g.
+ * float, double)
+ * \tparam IndexType Type of the arguments with which the data can be
+ * accessed (e.g. float, double, int64_t, T*)
+ *
+ * \note Cosine distance is defined as 1 - cosine similarity
+ */
+template <
+    class T, class DataSource, typename _DistanceType = T,
+    typename IndexType = size_t>
+struct Cosine_Adaptor
+{
+    using ElementType  = T;
+    using DistanceType = _DistanceType;
+
+    const DataSource& data_source;
+
+    Cosine_Adaptor(const DataSource& _data_source) : data_source(_data_source) {}
+
+    DistanceType evalMetric(
+        const T* a, const IndexType b_idx, size_t size,
+        DistanceType worst_dist = -1) const
+    {
+        DistanceType dot_product = DistanceType();
+        DistanceType norm_a = DistanceType();
+        DistanceType norm_b = DistanceType();
+        size_t d = 0;
+
+        for (size_t i = 0; i < size; ++i) {
+            const T b = data_source.kdtree_get_pt(b_idx, i);
+            dot_product += a[i] * b;
+            norm_a += a[i] * a[i];
+            norm_b += b * b;
+            d++;
+        }
+
+        if (norm_a == 0 || norm_b == 0) {
+            return DistanceType(1);  // Maximum distance if either vector is zero
+        }
+
+        const DistanceType cosine_similarity = dot_product / (std::sqrt(norm_a) * std::sqrt(norm_b));
+        return DistanceType(1) - cosine_similarity;
+    }
+
+    template <typename U, typename V>
+    DistanceType accum_dist(const U a, const V b, const size_t) const
+    {
+        // This is not used for cosine distance as it requires global normalization
+        return DistanceType();
+    }
+};
+
+/** Hamming distance functor
+ *  Corresponding distance traits: nanoflann::metric_Hamming
+ *
+ * \tparam T Type of the elements (must be integer type, e.g. uint8_t, uint32_t)
+ * \tparam DataSource Source of the data, i.e. where the vectors are stored
+ * \tparam _DistanceType Type of distance variables (must be signed) (e.g.
+ * float, double, int)
+ * \tparam IndexType Type of the arguments with which the data can be
+ * accessed (e.g. float, double, int64_t, T*)
+ */
+template <
+    class T, class DataSource, typename _DistanceType = int,
+    typename IndexType = size_t>
+struct Hamming_Adaptor
+{
+    using ElementType  = T;
+    using DistanceType = _DistanceType;
+
+    const DataSource& data_source;
+
+    Hamming_Adaptor(const DataSource& _data_source) : data_source(_data_source) {}
+
+    DistanceType evalMetric(
+        const T* a, const IndexType b_idx, size_t size,
+        DistanceType worst_dist = -1) const
+    {
+        DistanceType distance = DistanceType();
+        size_t d = 0;
+
+        for (size_t i = 0; i < size; ++i) {
+            const T b = data_source.kdtree_get_pt(b_idx, i);
+            distance += std::popcount(static_cast<unsigned int>(a[i] ^ b));
+            d++;
+            if ((worst_dist > 0) && (distance > worst_dist)) {
+                return distance;
+            }
+        }
+        return distance;
+    }
+
+    template <typename U, typename V>
+    DistanceType accum_dist(const U a, const V b, const size_t) const
+    {
+        return std::popcount(static_cast<unsigned int>(a ^ b));
+    }
+};
+
+/** SE(3) distance functor
+ *  Corresponding distance traits: nanoflann::metric_SE3
+ *
+ * \tparam T Type of the elements (e.g. double, float)
+ * \tparam DataSource Source of the data, i.e. where the vectors are stored
+ * \tparam _DistanceType Type of distance variables (must be signed) (e.g.
+ * float, double)
+ * \tparam IndexType Type of the arguments with which the data can be
+ * accessed (e.g. float, double, int64_t, T*)
+ *
+ * \note SE(3) distance is calculated as a weighted sum of rotation distance (using
+ * quaternion L2 distance) and translation distance (using Euclidean distance)
+ *
+ * \note The input vectors are expected to be in the format [qx, qy, qz, qw, tx, ty, tz]
+ * where qx, qy, qz, qw are the quaternion components and tx, ty, tz are the translation components
+ */
+template <
+    class T, class DataSource, typename _DistanceType = T,
+    typename IndexType = size_t>
+struct SE3_Adaptor
+{
+    using ElementType  = T;
+    using DistanceType = _DistanceType;
+
+    const DataSource& data_source;
+    const DistanceType rotation_weight;  // Weight for rotation component
+    const DistanceType translation_weight;  // Weight for translation component
+
+    /**
+     * Constructor
+     * \param _data_source Data source
+     * \param _rotation_weight Weight for rotation component (default: 1.0)
+     * \param _translation_weight Weight for translation component (default: 1.0)
+     */
+    SE3_Adaptor(const DataSource& _data_source,
+                DistanceType _rotation_weight = DistanceType(1.0),
+                DistanceType _translation_weight = DistanceType(1.0))
+        : data_source(_data_source),
+          rotation_weight(_rotation_weight),
+          translation_weight(_translation_weight)
+    {
+        assert(rotation_weight > 0 && translation_weight > 0);
+    }
+
+    DistanceType evalMetric(
+        const T* a, const IndexType b_idx, size_t size,
+        DistanceType worst_dist = -1) const
+    {
+        assert(size == 7);  // SE(3) requires 7 dimensions: 4 for quaternion, 3 for translation
+
+        DistanceType rotation_dist = DistanceType();
+        DistanceType translation_dist = DistanceType();
+
+        // Calculate rotation distance (quaternion L2 distance)
+        for (size_t i = 0; i < 4; ++i) {
+            const DistanceType diff = a[i] - data_source.kdtree_get_pt(b_idx, i);
+            rotation_dist += diff * diff;
+        }
+        rotation_dist = std::sqrt(rotation_dist);
+
+        // Calculate translation distance (Euclidean distance)
+        for (size_t i = 4; i < 7; ++i) {
+            const DistanceType diff = a[i] - data_source.kdtree_get_pt(b_idx, i);
+            translation_dist += diff * diff;
+        }
+        translation_dist = std::sqrt(translation_dist);
+
+        // Combine rotation and translation distances with weights
+        const DistanceType total_dist = 
+            rotation_weight * rotation_dist + translation_weight * translation_dist;
+
+        return total_dist;
+    }
+
+    template <typename U, typename V>
+    DistanceType accum_dist(const U a, const V b, const size_t idx) const
+    {
+        // This is not used for SE(3) distance as it requires separate handling of rotation and translation
+        return DistanceType();
+    }
+};
+
 /** Metaprogramming helper traits class for the L1 (Manhattan) metric */
 struct metric_L1 : public Metric
 {
@@ -784,6 +970,36 @@ struct metric_SO3 : public Metric
     struct traits
     {
         using distance_t = SO3_Adaptor<T, DataSource, T, IndexType>;
+    };
+};
+
+/** Metaprogramming helper traits class for the Cosine distance metric */
+struct metric_Cosine : public Metric
+{
+    template <class T, class DataSource, typename IndexType = size_t>
+    struct traits
+    {
+        using distance_t = Cosine_Adaptor<T, DataSource, T, IndexType>;
+    };
+};
+
+/** Metaprogramming helper traits class for the Hamming distance metric */
+struct metric_Hamming : public Metric
+{
+    template <class T, class DataSource, typename IndexType = size_t>
+    struct traits
+    {
+        using distance_t = Hamming_Adaptor<T, DataSource, int, IndexType>;
+    };
+};
+
+/** Metaprogramming helper traits class for the SE(3) distance metric */
+struct metric_SE3 : public Metric
+{
+    template <class T, class DataSource, typename IndexType = size_t>
+    struct traits
+    {
+        using distance_t = SE3_Adaptor<T, DataSource, T, IndexType>;
     };
 };
 
@@ -838,6 +1054,112 @@ struct SearchParameters
                   //!< distance (default: true)
 };
 /** @} */
+
+/**
+ * Auto-tuning function to automatically determine the best KD-tree parameters
+ * based on dataset characteristics.
+ *
+ * @param dataset Dataset adaptor
+ * @param leaf_max_size Optional hint for leaf maximum size
+ * @param n_thread_build Optional hint for number of threads to use for building
+ * @return Optimized KD-tree parameters
+ */
+template <typename DatasetAdaptor>
+KDTreeSingleIndexAdaptorParams autotune_index_params(
+    const DatasetAdaptor& dataset,
+    size_t dim,
+    size_t leaf_max_size = 0,
+    unsigned int n_thread_build = 0
+) {
+    size_t n_points = dataset.kdtree_get_point_count();
+    
+    // 默认参数
+    KDTreeSingleIndexAdaptorParams params;
+    
+    // 根据数据集大小和维度自动调整叶子节点大小
+    if (leaf_max_size == 0) {
+        // 对于高维数据，使用较小的叶子节点
+        if (dim < 10) {
+            params.leaf_max_size = 20;
+        } else if (dim < 20) {
+            params.leaf_max_size = 10;
+        } else {
+            params.leaf_max_size = 5;
+        }
+        
+        // 对于大数据集，使用稍大的叶子节点
+        if (n_points > 100000) {
+            params.leaf_max_size *= 2;
+        } else if (n_points > 1000000) {
+            params.leaf_max_size *= 3;
+        }
+    } else {
+        params.leaf_max_size = leaf_max_size;
+    }
+    
+    // 根据系统CPU核心数自动调整线程数
+    if (n_thread_build == 0) {
+        #ifdef _OPENMP
+        params.n_thread_build = omp_get_max_threads();
+        #else
+        params.n_thread_build = 1;
+        #endif
+    } else {
+        params.n_thread_build = n_thread_build;
+    }
+    
+    // 根据数据集大小决定是否使用并行构建
+    if (n_points < 10000) {
+        params.n_thread_build = 1; // 小数据集不需要并行构建
+    }
+    
+    return params;
+}
+
+/**
+ * Auto-tuning function to automatically determine the best search parameters
+ * based on dataset characteristics.
+ *
+ * @param dataset Dataset adaptor
+ * @param eps Optional hint for epsilon value
+ * @param sorted Optional hint for sorted results
+ * @return Optimized search parameters
+ */
+template <typename DatasetAdaptor>
+SearchParameters autotune_search_params(
+    const DatasetAdaptor& dataset,
+    size_t dim,
+    float eps = -1,
+    bool sorted = true
+) {
+    size_t n_points = dataset.kdtree_get_point_count();
+    
+    // 默认参数
+    SearchParameters params;
+    
+    // 根据数据集大小和维度自动调整epsilon值
+    if (eps < 0) {
+        // 对于高维数据，使用较大的epsilon
+        if (dim < 10) {
+            params.eps = 0.0;
+        } else if (dim < 20) {
+            params.eps = 0.01;
+        } else {
+            params.eps = 0.05;
+        }
+        
+        // 对于大数据集，使用稍大的epsilon
+        if (n_points > 100000) {
+            params.eps *= 2;
+        }
+    } else {
+        params.eps = eps;
+    }
+    
+    params.sorted = sorted;
+    
+    return params;
+}
 
 /** @addtogroup memalloc_grp Memory allocation
  * @{ */
