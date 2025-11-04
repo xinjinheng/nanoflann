@@ -114,6 +114,28 @@ if(NANOFLANN_BUILD_TESTS)
 	add_subdirectory(tests)
 endif()
 
+# Python bindings
+option(NANOFLANN_BUILD_PYTHON_BINDINGS "Build Python bindings" OFF)
+if(NANOFLANN_BUILD_PYTHON_BINDINGS)
+	find_package(pybind11 REQUIRED)
+	
+	# 创建Python绑定模块
+	pybind11_add_module(nanoflann_python nanoflann_python.cpp)
+	
+	# 链接nanoflann库
+	target_link_libraries(nanoflann_python PRIVATE nanoflann::nanoflann)
+	
+	# 设置输出目录
+	set_target_properties(nanoflann_python PROPERTIES
+		LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/python"
+	)
+	
+	# 安装模块
+	install(TARGETS nanoflann_python
+		LIBRARY DESTINATION python
+	)
+endif()
+
 # --------------------------------------------------------------------
 # Install/uninstall targets
 # --------------------------------------------------------------------
