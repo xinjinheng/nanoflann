@@ -51,14 +51,85 @@
 #include <cmath>  // for abs()
 #include <cstdint>
 #include <cstdlib>  // for abs()
+#include <cstring>  // for memset
 #include <functional>  // std::reference_wrapper
 #include <future>
 #include <istream>
 #include <limits>  // std::numeric_limits
+#include <memory>  // for std::unique_ptr
 #include <ostream>
 #include <stdexcept>
 #include <unordered_set>
 #include <vector>
+#include <shared_mutex>  // for std::shared_mutex
+#include <chrono>  // for timeouts
+#include <crc32c/crc32c.h>  // for CRC32 checksum
+
+// Exception classes
+template <typename T>
+class InvalidDatasetException : public std::runtime_error
+{
+public:
+    InvalidDatasetException(const std::string& msg, const T& dataset)
+        : std::runtime_error(msg)
+        , dataset_(dataset)
+    {}
+    
+    const T& getDataset() const { return dataset_; }
+    
+private:
+    const T& dataset_;
+};
+
+template <typename T>
+class DimensionMismatchException : public std::runtime_error
+{
+public:
+    DimensionMismatchException(const std::string& msg, size_t expected, size_t actual)
+        : std::runtime_error(msg)
+        , expected_(expected)
+        , actual_(actual)
+    {}
+    
+    size_t getExpected() const { return expected_; }
+    size_t getActual() const { return actual_; }
+    
+private:
+    size_t expected_;
+    size_t actual_;
+};
+
+class EmptyFileException : public std::runtime_error
+{
+public:
+    EmptyFileException(const std::string& msg)
+        : std::runtime_error(msg)
+    {}
+};
+
+class IndexCorruptedException : public std::runtime_error
+{
+public:
+    IndexCorruptedException(const std::string& msg)
+        : std::runtime_error(msg)
+    {}
+};
+
+class NetworkTimeoutException : public std::runtime_error
+{
+public:
+    NetworkTimeoutException(const std::string& msg)
+        : std::runtime_error(msg)
+    {}
+};
+
+class NetworkConnectionException : public std::runtime_error
+{
+public:
+    NetworkConnectionException(const std::string& msg)
+        : std::runtime_error(msg)
+    {}
+};
 
 /** Library version: 0xMmP (M=Major,m=minor,P=patch) */
 #define NANOFLANN_VERSION 0x171
@@ -811,18 +882,20 @@ struct KDTreeSingleIndexAdaptorParams
 {
     KDTreeSingleIndexAdaptorParams(
         size_t                        _leaf_max_size = 10,
-        KDTreeSingleIndexAdaptorFlags _flags =
+        KDTreeSingleIndexAdaptorFlags _flags = 
             KDTreeSingleIndexAdaptorFlags::None,
-        unsigned int _n_thread_build = 1)
+        unsigned int _n_thread_build = 1,
+        std::chrono::seconds _build_timeout = std::chrono::seconds(30))
         : leaf_max_size(_leaf_max_size),
           flags(_flags),
-          n_thread_build(_n_thread_build)
-    {
-    }
+          n_thread_build(_n_thread_build),
+          build_timeout(_build_timeout)
+    {}
 
     size_t                        leaf_max_size;
     KDTreeSingleIndexAdaptorFlags flags;
     unsigned int                  n_thread_build;
+    std::chrono::seconds          build_timeout; // 默认30秒
 };
 
 /** Search options for KDTreeSingleIndexAdaptor::findNeighbors() */
@@ -1076,6 +1149,32 @@ class KDTreeBaseClass
     /// Number of points in the dataset when the index was built
     Size      size_at_index_build_ = 0;
     Dimension dim_                 = 0;  //!< Dimensionality of each data point
+    std::chrono::seconds build_timeout_ = std::chrono::seconds(30);  // 默认30秒
+    
+    /**
+     * Check if the index is valid and ready for queries.
+     * @return true if the index is valid, false otherwise
+     */
+    bool isIndexValid() const
+    {
+        // Check if root node exists
+        if (root_node_ == nullptr) {
+            return false;
+        }
+        
+        // Check if index was built with at least one point
+        if (size_at_index_build_ == 0) {
+            return false;
+        }
+        
+        // Check if current dataset size matches the size when index was built
+        // Note: This check is commented out because dynamic indexes allow adding/removing points
+        // if (size_ != size_at_index_build_) {
+        //     return false;
+        // }
+        
+        return true;
+    }
 
     /** Define "BoundingBox" as a fixed-size or variable-size container
      * depending on "DIM" */
@@ -1664,24 +1763,33 @@ class KDTreeSingleIndexAdaptor
         init_vind();
         this->freeIndex(*this);
         Base::size_at_index_build_ = Base::size_;
-        if (Base::size_ == 0) return;
+        if (Base::size_ == 0) {
+            //第一层防护：数据集为空时抛出异常
+            throw InvalidDatasetException<DatasetAdaptor>(
+                "Cannot build index on empty dataset", dataset_);
+        }
         computeBoundingBox(Base::root_bbox_);
         // construct the tree
-        if (Base::n_thread_build_ == 1)
-        {
-            Base::root_node_ =
-                this->divideTree(*this, 0, Base::size_, Base::root_bbox_);
-        }
-        else
-        {
+        try {
+            if (Base::n_thread_build_ == 1)
+            {
+                Base::root_node_ = this->divideTree(*this, 0, Base::size_, Base::root_bbox_);
+            }
+            else
+            {
 #ifndef NANOFLANN_NO_THREADS
-            std::atomic<unsigned int> thread_count(0u);
-            std::mutex                mutex;
-            Base::root_node_ = this->divideTreeConcurrent(
-                *this, 0, Base::size_, Base::root_bbox_, thread_count, mutex);
+                std::atomic<unsigned int> thread_count(0u);
+                std::mutex                mutex;
+                Base::root_node_ = this->divideTreeConcurrent(
+                    *this, 0, Base::size_, Base::root_bbox_, thread_count, mutex);
 #else /* NANOFLANN_NO_THREADS */
-            throw std::runtime_error("Multithreading is disabled");
+                throw std::runtime_error("Multithreading is disabled");
 #endif /* NANOFLANN_NO_THREADS */
+            }
+        } catch (const std::bad_alloc& e) {
+            //第二层防护：内存分配失败时回滚
+            this->freeIndex(*this);
+            throw;
         }
     }
 
@@ -1749,6 +1857,11 @@ class KDTreeSingleIndexAdaptor
         const ElementType* query_point, const Size num_closest,
         IndexType* out_indices, DistanceType* out_distances) const
     {
+        //第三层防护：检查索引是否有效
+        if (!this->isIndexValid()) {
+            //索引无效，触发自动重建
+            const_cast<KDTreeSingleIndexAdaptor*>(this)->buildIndex();
+        }
         nanoflann::KNNResultSet<DistanceType, IndexType> resultSet(num_closest);
         resultSet.init(out_indices, out_distances);
         findNeighbors(resultSet, query_point);
@@ -1779,6 +1892,11 @@ class KDTreeSingleIndexAdaptor
         std::vector<ResultItem<IndexType, DistanceType>>& IndicesDists,
         const SearchParameters& searchParams = {}) const
     {
+        //第三层防护：检查索引是否有效
+        if (!this->isIndexValid()) {
+            //索引无效，触发自动重建
+            const_cast<KDTreeSingleIndexAdaptor*>(this)->buildIndex();
+        }
         RadiusResultSet<DistanceType, IndexType> resultSet(
             radius, IndicesDists);
         const Size nFound =
@@ -2080,7 +2198,7 @@ class KDTreeSingleIndexDynamicAdaptor_
     KDTreeSingleIndexDynamicAdaptor_(
         const Dimension dimensionality, const DatasetAdaptor& inputData,
         std::vector<int>&                     treeIndex,
-        const KDTreeSingleIndexAdaptorParams& params =
+        const KDTreeSingleIndexAdaptorParams& params = 
             KDTreeSingleIndexAdaptorParams())
         : dataset_(inputData),
           index_params_(params),
@@ -2093,6 +2211,7 @@ class KDTreeSingleIndexDynamicAdaptor_
         Base::dim_ = dimensionality;
         if (DIM > 0) Base::dim_ = DIM;
         Base::leaf_max_size_ = params.leaf_max_size;
+        Base::build_timeout_ = params.build_timeout;
         if (params.n_thread_build > 0)
         {
             Base::n_thread_build_ = params.n_thread_build;
@@ -2133,24 +2252,33 @@ class KDTreeSingleIndexDynamicAdaptor_
         Base::size_ = Base::vAcc_.size();
         this->freeIndex(*this);
         Base::size_at_index_build_ = Base::size_;
-        if (Base::size_ == 0) return;
+        if (Base::size_ == 0) {
+            //第一层防护：数据集为空时抛出异常
+            throw InvalidDatasetException<DatasetAdaptor>(
+                "Cannot build index on empty dataset", dataset_);
+        }
         computeBoundingBox(Base::root_bbox_);
         // construct the tree
-        if (Base::n_thread_build_ == 1)
-        {
-            Base::root_node_ =
-                this->divideTree(*this, 0, Base::size_, Base::root_bbox_);
-        }
-        else
-        {
+        try {
+            if (Base::n_thread_build_ == 1)
+            {
+                Base::root_node_ = this->divideTree(*this, 0, Base::size_, Base::root_bbox_);
+            }
+            else
+            {
 #ifndef NANOFLANN_NO_THREADS
-            std::atomic<unsigned int> thread_count(0u);
-            std::mutex                mutex;
-            Base::root_node_ = this->divideTreeConcurrent(
-                *this, 0, Base::size_, Base::root_bbox_, thread_count, mutex);
+                std::atomic<unsigned int> thread_count(0u);
+                std::mutex                mutex;
+                Base::root_node_ = this->divideTreeConcurrent(
+                    *this, 0, Base::size_, Base::root_bbox_, thread_count, mutex);
 #else /* NANOFLANN_NO_THREADS */
-            throw std::runtime_error("Multithreading is disabled");
+                throw std::runtime_error("Multithreading is disabled");
 #endif /* NANOFLANN_NO_THREADS */
+            }
+        } catch (const std::bad_alloc& e) {
+            //第二层防护：内存分配失败时回滚
+            this->freeIndex(*this);
+            throw;
         }
     }
 
@@ -2217,6 +2345,13 @@ class KDTreeSingleIndexDynamicAdaptor_
         IndexType* out_indices, DistanceType* out_distances,
         const SearchParameters& searchParams = {}) const
     {
+        //第三层防护：检查所有索引是否有效
+        for (size_t i = 0; i < index_.size(); ++i) {
+            if (!index_[i].isIndexValid()) {
+                //索引无效，触发自动重建
+                const_cast<index_container_t&>(index_[i]).buildIndex();
+            }
+        }
         nanoflann::KNNResultSet<DistanceType, IndexType> resultSet(num_closest);
         resultSet.init(out_indices, out_distances);
         findNeighbors(resultSet, query_point, searchParams);
@@ -2247,6 +2382,13 @@ class KDTreeSingleIndexDynamicAdaptor_
         std::vector<ResultItem<IndexType, DistanceType>>& IndicesDists,
         const SearchParameters& searchParams = {}) const
     {
+        //第三层防护：检查所有索引是否有效
+        for (size_t i = 0; i < index_.size(); ++i) {
+            if (!index_[i].isIndexValid()) {
+                //索引无效，触发自动重建
+                const_cast<index_container_t&>(index_[i]).buildIndex();
+            }
+        }
         RadiusResultSet<DistanceType, IndexType> resultSet(
             radius, IndicesDists);
         const size_t nFound =
