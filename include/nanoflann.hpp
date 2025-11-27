@@ -60,6 +60,22 @@
 #include <unordered_set>
 #include <vector>
 
+// Macros for enabling/disabling features
+#ifndef NANOFLANN_ENABLE_EXCEPTIONS
+#define NANOFLANN_ENABLE_EXCEPTIONS 1
+#endif
+
+#ifndef NANOFLANN_ENABLE_TIMEOUT
+#define NANOFLANN_ENABLE_TIMEOUT 1
+#endif
+
+// Conditional exception support
+#if NANOFLANN_ENABLE_EXCEPTIONS
+#define NANOFLANN_THROW(exc) throw exc
+#else
+#define NANOFLANN_THROW(exc) assert(false && #exc)
+#endif
+
 /** Library version: 0xMmP (M=Major,m=minor,P=patch) */
 #define NANOFLANN_VERSION 0x171
 
@@ -81,6 +97,97 @@ namespace nanoflann
 {
 /** @addtogroup nanoflann_grp nanoflann C++ library for KD-trees
  *  @{ */
+
+/** @addtogroup exceptions_grp Exception classes
+ *  @{ */
+
+/** Base class for all nanoflann exceptions */
+class Exception : public std::exception
+{
+public:
+    explicit Exception(const std::string& message)
+        : message_(message) {}
+    
+    const char* what() const noexcept override
+    {
+        return message_.c_str();
+    }
+    
+protected:
+    std::string message_;
+};
+
+/** Exception thrown when a null pointer is encountered */
+class NullPointerException : public Exception
+{
+public:
+    explicit NullPointerException(const std::string& message)
+        : Exception(message) {}
+};
+
+/** Exception thrown when invalid data is encountered */
+class InvalidDataException : public Exception
+{
+public:
+    explicit InvalidDataException(const std::string& message)
+        : Exception(message) {}
+};
+
+/** Exception thrown when memory allocation fails */
+class MemoryAllocationException : public Exception
+{
+public:
+    explicit MemoryAllocationException(const std::string& message)
+        : Exception(message) {}
+};
+
+/** Exception thrown when invalid parameters are passed to a function */
+class InvalidParameterException : public Exception
+{
+public:
+    explicit InvalidParameterException(const std::string& message)
+        : Exception(message) {}
+};
+
+/** Exception thrown when a search operation times out */
+class SearchTimeoutException : public Exception
+{
+public:
+    explicit SearchTimeoutException(const std::string& message, size_t searched_points = 0, size_t found_results = 0)
+        : Exception(message), searched_points_(searched_points), found_results_(found_results) {}
+    
+    size_t getSearchedPoints() const noexcept
+    {
+        return searched_points_;
+    }
+    
+    size_t getFoundResults() const noexcept
+    {
+        return found_results_;
+    }
+    
+private:
+    size_t searched_points_;
+    size_t found_results_;
+};
+
+/** Exception thrown when concurrent modification of data is detected */
+class ConcurrentModificationException : public Exception
+{
+public:
+    explicit ConcurrentModificationException(const std::string& message)
+        : Exception(message) {}
+};
+
+/** Exception thrown when invalid point data (NaN or infinity) is encountered */
+class InvalidPointDataException : public Exception
+{
+public:
+    explicit InvalidPointDataException(const std::string& message)
+        : Exception(message) {}
+};
+
+/** @} */
 
 /** the PI constant (required to avoid MSVC missing symbols) */
 template <typename T>
@@ -134,7 +241,7 @@ inline typename std::enable_if<!has_resize<Container>::value, void>::type
     resize(Container& c, const size_t nElements)
 {
     if (nElements != c.size())
-        throw std::logic_error("Try to change the size of a std::array.");
+        NANOFLANN_THROW(InvalidParameterException("Try to change the size of a std::array."));
 }
 
 /**
@@ -427,9 +534,9 @@ class RadiusResultSet
     ResultItem<IndexType, DistanceType> worst_item() const
     {
         if (m_indices_dists.empty())
-            throw std::runtime_error(
+            NANOFLANN_THROW(InvalidDataException(
                 "Cannot invoke RadiusResultSet::worst_item() on "
-                "an empty list of results.");
+                "an empty list of results."));
         auto it = std::max_element(
             m_indices_dists.begin(), m_indices_dists.end(), IndexDist_Sorter());
         return *it;
@@ -837,6 +944,19 @@ struct SearchParameters
     bool  sorted;  //!< only for radius search, require neighbours sorted by
                   //!< distance (default: true)
 };
+
+/**
+ * Extended search parameters with timeout support
+ */
+struct SearchParametersEx : public SearchParameters
+{
+    SearchParametersEx(float eps_ = 0, bool sorted_ = true, size_t timeout_ms_ = 0)
+        : SearchParameters(eps_, sorted_), timeout_ms(timeout_ms_)
+    {
+    }
+
+    size_t timeout_ms;  //!< maximum time allowed for search in milliseconds (default: 0 = no timeout)
+};
 /** @} */
 
 /** @addtogroup memalloc_grp Memory allocation
@@ -935,7 +1055,7 @@ class PooledAllocator
             void* m = ::malloc(blocksize);
             if (!m)
             {
-                throw std::bad_alloc();
+                NANOFLANN_THROW(MemoryAllocationException("Memory allocation failed"));
             }
 
             /* Fill first word of new block with pointer to previous block. */
@@ -1614,6 +1734,12 @@ class KDTreeSingleIndexAdaptor
           indexParams(params),
           distance_(inputData, std::forward<Args>(args)...)
     {
+        // Validate input parameters
+        if (dimensionality <= 0)
+            NANOFLANN_THROW(InvalidParameterException("Dimensionality must be a positive integer"));
+        if (dataset_.kdtree_get_point_count() == 0)
+            NANOFLANN_THROW(InvalidDataException("Dataset is empty"));
+        
         init(dimensionality, params);
     }
 
@@ -1622,6 +1748,12 @@ class KDTreeSingleIndexAdaptor
         const KDTreeSingleIndexAdaptorParams& params = {})
         : dataset_(inputData), indexParams(params), distance_(inputData)
     {
+        // Validate input parameters
+        if (dimensionality <= 0)
+            NANOFLANN_THROW(InvalidParameterException("Dimensionality must be a positive integer"));
+        if (dataset_.kdtree_get_point_count() == 0)
+            NANOFLANN_THROW(InvalidDataException("Dataset is empty"));
+        
         init(dimensionality, params);
     }
 
@@ -1680,7 +1812,7 @@ class KDTreeSingleIndexAdaptor
             Base::root_node_ = this->divideTreeConcurrent(
                 *this, 0, Base::size_, Base::root_bbox_, thread_count, mutex);
 #else /* NANOFLANN_NO_THREADS */
-            throw std::runtime_error("Multithreading is disabled");
+            NANOFLANN_THROW(InvalidParameterException("Multithreading is disabled"));
 #endif /* NANOFLANN_NO_THREADS */
         }
     }
@@ -1709,12 +1841,14 @@ class KDTreeSingleIndexAdaptor
         RESULTSET& result, const ElementType* vec,
         const SearchParameters& searchParams = {}) const
     {
-        assert(vec);
+        // Validate input parameters
+        if (!vec)
+            NANOFLANN_THROW(NullPointerException("Query point pointer is null"));
         if (this->size(*this) == 0) return false;
         if (!Base::root_node_)
-            throw std::runtime_error(
+            NANOFLANN_THROW(InvalidDataException(
                 "[nanoflann] findNeighbors() called before building the "
-                "index.");
+                "index."));
         float epsError = 1 + searchParams.eps;
 
         // fixed or variable-sized container (depending on DIM)
@@ -1723,7 +1857,27 @@ class KDTreeSingleIndexAdaptor
         auto zero = static_cast<typename RESULTSET::DistanceType>(0);
         assign(dists, (DIM > 0 ? DIM : Base::dim_), zero);
         DistanceType dist = this->computeInitialDistances(*this, vec, dists);
-        searchLevel(result, vec, Base::root_node_, dist, dists, epsError);
+        
+        // Check if search parameters include timeout
+        const SearchParametersEx* paramsEx = dynamic_cast<const SearchParametersEx*>(&searchParams);
+        if (paramsEx && paramsEx->timeout_ms > 0)
+        {
+#if NANOFLANN_ENABLE_TIMEOUT
+            // Start timer
+            auto start_time = std::chrono::high_resolution_clock::now();
+            
+            // Search with timeout
+            searchLevelWithTimeout(result, vec, Base::root_node_, dist, dists, epsError, start_time, paramsEx->timeout_ms);
+#else
+            // Timeout is disabled, search without timeout
+            searchLevel(result, vec, Base::root_node_, dist, dists, epsError);
+#endif
+        }
+        else
+        {
+            // No timeout specified, search without timeout
+            searchLevel(result, vec, Base::root_node_, dist, dists, epsError);
+        }
 
         if (searchParams.sorted) result.sort();
 
@@ -1749,6 +1903,16 @@ class KDTreeSingleIndexAdaptor
         const ElementType* query_point, const Size num_closest,
         IndexType* out_indices, DistanceType* out_distances) const
     {
+        // Validate input parameters
+        if (!query_point)
+            NANOFLANN_THROW(NullPointerException("Query point pointer is null"));
+        if (num_closest <= 0)
+            NANOFLANN_THROW(InvalidParameterException("Number of closest neighbors must be a positive integer"));
+        if (!out_indices)
+            NANOFLANN_THROW(NullPointerException("Output indices pointer is null"));
+        if (!out_distances)
+            NANOFLANN_THROW(NullPointerException("Output distances pointer is null"));
+        
         nanoflann::KNNResultSet<DistanceType, IndexType> resultSet(num_closest);
         resultSet.init(out_indices, out_distances);
         findNeighbors(resultSet, query_point);
@@ -1779,9 +1943,15 @@ class KDTreeSingleIndexAdaptor
         std::vector<ResultItem<IndexType, DistanceType>>& IndicesDists,
         const SearchParameters& searchParams = {}) const
     {
+        // Validate input parameters
+        if (!query_point)
+            NANOFLANN_THROW(NullPointerException("Query point pointer is null"));
+        if (radius < 0)
+            NANOFLANN_THROW(InvalidParameterException("Radius must be a non-negative value"));
+        
         RadiusResultSet<DistanceType, IndexType> resultSet(
             radius, IndicesDists);
-        const Size nFound =
+        const Size nFound = 
             radiusSearchCustomCallback(query_point, resultSet, searchParams);
         return nFound;
     }
@@ -1821,6 +1991,18 @@ class KDTreeSingleIndexAdaptor
         IndexType* out_indices, DistanceType* out_distances,
         const DistanceType& radius) const
     {
+        // Validate input parameters
+        if (!query_point)
+            NANOFLANN_THROW(NullPointerException("Query point pointer is null"));
+        if (num_closest <= 0)
+            NANOFLANN_THROW(InvalidParameterException("Number of closest neighbors must be a positive integer"));
+        if (!out_indices)
+            NANOFLANN_THROW(NullPointerException("Output indices pointer is null"));
+        if (!out_distances)
+            NANOFLANN_THROW(NullPointerException("Output distances pointer is null"));
+        if (radius < 0)
+            NANOFLANN_THROW(InvalidParameterException("Radius must be a non-negative value"));
+        
         nanoflann::RKNNResultSet<DistanceType, IndexType> resultSet(
             num_closest, radius);
         resultSet.init(out_indices, out_distances);
@@ -1854,9 +2036,9 @@ class KDTreeSingleIndexAdaptor
         {
             const Size N = dataset_.kdtree_get_point_count();
             if (!N)
-                throw std::runtime_error(
+                NANOFLANN_THROW(InvalidDataException(
                     "[nanoflann] computeBoundingBox() called but "
-                    "no data points found.");
+                    "no data points found."));
             for (Dimension i = 0; i < dims; ++i)
             {
                 bbox[i].low = bbox[i].high =
@@ -1960,6 +2142,101 @@ class KDTreeSingleIndexAdaptor
         return true;
     }
 
+    /**
+     * Performs an exact search in the tree starting from a node with timeout support.
+     * 	param RESULTSET Should be any ResultSet<DistanceType>
+     * 
+eturn true if the search should be continued, false if the results are
+     * sufficient or timeout occurred
+     */
+    template <class RESULTSET>
+    bool searchLevelWithTimeout(
+        RESULTSET& result_set, const ElementType* vec, const NodePtr node,
+        DistanceType mindist, distance_vector_t& dists,
+        const float epsError, const std::chrono::high_resolution_clock::time_point& start_time,
+        const size_t timeout_ms) const
+    {
+        // Check if timeout has occurred
+        auto current_time = std::chrono::high_resolution_clock::now();
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(current_time - start_time).count();
+        if (elapsed_ms >= timeout_ms)
+        {
+            NANOFLANN_THROW(SearchTimeoutException("Search timed out", 0, result_set.size()));
+        }
+
+        // If this is a leaf node, then do check and return.
+        // If they are equal, both pointers are nullptr.
+        if (node->child1 == node->child2)
+        {
+            DistanceType worst_dist = result_set.worstDist();
+            for (Offset i = node->node_type.lr.left;
+                 i < node->node_type.lr.right; ++i)
+            {
+                const IndexType accessor = Base::vAcc_[i];  // reorder... : i;
+                DistanceType    dist     = distance_.evalMetric(
+                           vec, accessor, (DIM > 0 ? DIM : Base::dim_));
+                if (dist < worst_dist)
+                {
+                    if (!result_set.addPoint(dist, Base::vAcc_[i]))
+                    {
+                        // the resultset doesn't want to receive any more
+                        // points, we're done searching!
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        /* Which child branch should be taken first? */
+        Dimension    idx   = node->node_type.sub.divfeat;
+        ElementType  val   = vec[idx];
+        DistanceType diff1 = val - node->node_type.sub.divlow;
+        DistanceType diff2 = val - node->node_type.sub.divhigh;
+
+        NodePtr      bestChild;
+        NodePtr      otherChild;
+        DistanceType cut_dist;
+        if ((diff1 + diff2) < 0)
+        {
+            bestChild  = node->child1;
+            otherChild = node->child2;
+            cut_dist =
+                distance_.accum_dist(val, node->node_type.sub.divhigh, idx);
+        }
+        else
+        {
+            bestChild  = node->child2;
+            otherChild = node->child1;
+            cut_dist =
+                distance_.accum_dist(val, node->node_type.sub.divlow, idx);
+        }
+
+        /* Call recursively to search next level down. */
+        if (!searchLevelWithTimeout(result_set, vec, bestChild, mindist, dists, epsError, start_time, timeout_ms))
+        {
+            // the resultset doesn't want to receive any more points, we're done
+            // searching!
+            return false;
+        }
+
+        DistanceType dst = dists[idx];
+        mindist          = mindist + cut_dist - dst;
+        dists[idx]       = cut_dist;
+        if (mindist * epsError <= result_set.worstDist())
+        {
+            if (!searchLevelWithTimeout(
+                    result_set, vec, otherChild, mindist, dists, epsError, start_time, timeout_ms))
+            {
+                // the resultset doesn't want to receive any more points, we're
+                // done searching!
+                return false;
+            }
+        }
+        dists[idx] = dst;
+        return true;
+    }
+
    public:
     /**  Stores the index in a binary file.
      *   IMPORTANT NOTE: The set of data points is NOT stored in the file, so
@@ -1968,6 +2245,10 @@ class KDTreeSingleIndexAdaptor
      * examples/saveload_example.cpp \sa loadIndex  */
     void saveIndex(std::ostream& stream) const
     {
+        // Validate input parameters
+        if (!stream.good())
+            NANOFLANN_THROW(InvalidDataException("Output stream is not valid"));
+        
         Base::saveIndex(*this, stream);
     }
 
@@ -1976,7 +2257,14 @@ class KDTreeSingleIndexAdaptor
      * the index object must be constructed associated to the same source of
      * data points used while building the index. See the example:
      * examples/saveload_example.cpp \sa loadIndex  */
-    void loadIndex(std::istream& stream) { Base::loadIndex(*this, stream); }
+    void loadIndex(std::istream& stream) 
+    {
+        // Validate input parameters
+        if (!stream.good())
+            NANOFLANN_THROW(InvalidDataException("Input stream is not valid"));
+        
+        Base::loadIndex(*this, stream); 
+    }
 
 };  // class KDTree
 
@@ -2380,6 +2668,90 @@ class KDTreeSingleIndexDynamicAdaptor_
         dists[idx] = dst;
     }
 
+    /**
+     * Performs an exact search in the tree starting from a node with timeout support.
+     * 	param RESULTSET Should be any ResultSet<DistanceType>
+     */
+    template <class RESULTSET>
+    void searchLevelWithTimeout(
+        RESULTSET& result_set, const ElementType* vec, const NodePtr node,
+        DistanceType mindist, distance_vector_t& dists,
+        const float epsError, const std::chrono::high_resolution_clock::time_point& start_time,
+        const size_t timeout_ms) const
+    {
+        // Check if timeout has occurred
+        auto current_time = std::chrono::high_resolution_clock::now();
+        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(current_time - start_time).count();
+        if (elapsed_ms >= timeout_ms)
+        {
+            NANOFLANN_THROW(SearchTimeoutException("Search timed out", 0, result_set.size()));
+        }
+
+        // If this is a leaf node, then do check and return.
+        // If they are equal, both pointers are nullptr.
+        if (node->child1 == node->child2)
+        {
+            DistanceType worst_dist = result_set.worstDist();
+            for (Offset i = node->node_type.lr.left;
+                 i < node->node_type.lr.right; ++i)
+            {
+                const IndexType index = Base::vAcc_[i];  // reorder... : i;
+                if (treeIndex_[index] == -1) continue;
+                DistanceType dist = distance_.evalMetric(
+                    vec, index, (DIM > 0 ? DIM : Base::dim_));
+                if (dist < worst_dist)
+                {
+                    if (!result_set.addPoint(
+                            static_cast<typename RESULTSET::DistanceType>(dist),
+                            static_cast<typename RESULTSET::IndexType>(
+                                Base::vAcc_[i])))
+                    {
+                        // the resultset doesn't want to receive any more
+                        // points, we're done searching!
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        /* Which child branch should be taken first? */
+        Dimension    idx   = node->node_type.sub.divfeat;
+        ElementType  val   = vec[idx];
+        DistanceType diff1 = val - node->node_type.sub.divlow;
+        DistanceType diff2 = val - node->node_type.sub.divhigh;
+
+        NodePtr      bestChild;
+        NodePtr      otherChild;
+        DistanceType cut_dist;
+        if ((diff1 + diff2) < 0)
+        {
+            bestChild  = node->child1;
+            otherChild = node->child2;
+            cut_dist =
+                distance_.accum_dist(val, node->node_type.sub.divhigh, idx);
+        }
+        else
+        {
+            bestChild  = node->child2;
+            otherChild = node->child1;
+            cut_dist =
+                distance_.accum_dist(val, node->node_type.sub.divlow, idx);
+        }
+
+        /* Call recursively to search next level down. */
+        searchLevelWithTimeout(result_set, vec, bestChild, mindist, dists, epsError, start_time, timeout_ms);
+
+        DistanceType dst = dists[idx];
+        mindist          = mindist + cut_dist - dst;
+        dists[idx]       = cut_dist;
+        if (mindist * epsError <= result_set.worstDist())
+        {
+            searchLevelWithTimeout(result_set, vec, otherChild, mindist, dists, epsError, start_time, timeout_ms);
+        }
+        dists[idx] = dst;
+    }
+
    public:
     /**  Stores the index in a binary file.
      *   IMPORTANT NOTE: The set of data points is NOT stored in the file, so
@@ -2659,13 +3031,13 @@ struct KDTreeEigenMatrixAdaptor
     {
         const auto dims = row_major ? mat.get().cols() : mat.get().rows();
         if (static_cast<Dimension>(dims) != dimensionality)
-            throw std::runtime_error(
+            NANOFLANN_THROW(InvalidParameterException(
                 "Error: 'dimensionality' must match column count in data "
-                "matrix");
+                "matrix"));
         if (DIM > 0 && static_cast<int32_t>(dims) != DIM)
-            throw std::runtime_error(
+            NANOFLANN_THROW(InvalidParameterException(
                 "Data set dimensionality does not match the 'DIM' template "
-                "argument");
+                "argument"));
         index_ = new index_t(
             dims, *this /* adaptor */,
             nanoflann::KDTreeSingleIndexAdaptorParams(

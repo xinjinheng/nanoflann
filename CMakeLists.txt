@@ -44,6 +44,23 @@ if (${CMAKE_SOURCE_DIR} STREQUAL ${PROJECT_SOURCE_DIR})
 	set_property(GLOBAL PROPERTY PREDEFINED_TARGETS_FOLDER "CMakeTargets")
 endif()
 
+# Options for enabling/disabling features
+option(NANOFLANN_ENABLE_EXCEPTIONS "Enable exception handling in nanoflann" ON)
+option(NANOFLANN_ENABLE_TIMEOUT "Enable search timeout control in nanoflann" ON)
+
+# Define macros based on options
+if(NANOFLANN_ENABLE_EXCEPTIONS)
+    add_definitions(-DNANOFLANN_ENABLE_EXCEPTIONS)
+else()
+    add_definitions(-DNANOFLANN_DISABLE_EXCEPTIONS)
+endif()
+
+if(NANOFLANN_ENABLE_TIMEOUT)
+    add_definitions(-DNANOFLANN_ENABLE_TIMEOUT)
+else()
+    add_definitions(-DNANOFLANN_DISABLE_TIMEOUT)
+endif()
+
 add_definitions ( -DNANOFLANN_PATH="${CMAKE_SOURCE_DIR}" )
 
 include(GNUInstallDirs)
